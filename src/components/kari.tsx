@@ -1,7 +1,21 @@
 "use client";
 
+import type { EditorView } from "@codemirror/view";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { EditorArchivo } from "@/components/editor-archivo";
+import {
+  arreglarTabs,
+  camposDeMemoria,
+  limpiarErrorMotor,
+  tieneTabsAlInicio,
+  traducirErrorMotor,
+  ubicarErrorMotor,
+  validarAgent,
+  validarMemory,
+  validarSkill,
+  type Problema,
+} from "@/lib/validar";
 
 type Textos = { agent_yml: string; memory_yml: string; skill_md: string };
 type Meta = { version_id: number | null; guardado_por: string | null; guardado_en: string | null };
@@ -20,11 +34,14 @@ type Mensaje =
       error?: string | null;
     };
 
-const ARCHIVOS: { key: keyof Textos; label: string }[] = [
-  { key: "agent_yml", label: "agent.yml" },
-  { key: "memory_yml", label: "memory.yml" },
-  { key: "skill_md", label: "skill.md" },
+const ARCHIVOS: { key: keyof Textos; label: string; tipo: "yaml" | "md" }[] = [
+  { key: "agent_yml", label: "agent.yml", tipo: "yaml" },
+  { key: "memory_yml", label: "memory.yml", tipo: "yaml" },
+  { key: "skill_md", label: "skill.md", tipo: "md" },
 ];
+
+const SIN_PROBLEMAS: Record<keyof Textos, Problema[]> = { agent_yml: [], memory_yml: [], skill_md: [] };
+const NINGUNO = new Set<string>();
 
 let nextId = 1;
 
@@ -73,6 +90,47 @@ export function Kari({ nombre }: { nombre: string }) {
   const [input, setInput] = useState("");
   const finRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Validación mientras se escribe: las mismas reglas que el loader del motor.
+  // skill.md mira memory.yml para saber qué @memory.project.* existen.
+  const memoriaTexto = borrador?.memory_yml;
+  const validadores = useMemo(() => {
+    const campos = memoriaTexto !== undefined ? camposDeMemoria(memoriaTexto) : NINGUNO;
+    return {
+      agent_yml: validarAgent,
+      memory_yml: validarMemory,
+      skill_md: (t: string) => validarSkill(t, campos),
+    };
+  }, [memoriaTexto]);
+  const problemas = useMemo(
+    () =>
+      borrador
+        ? {
+            agent_yml: validadores.agent_yml(borrador.agent_yml),
+            memory_yml: validadores.memory_yml(borrador.memory_yml),
+            skill_md: validadores.skill_md(borrador.skill_md),
+          }
+        : SIN_PROBLEMAS,
+    [borrador, validadores],
+  );
+  const errores = ARCHIVOS.reduce(
+    (n, { key }) => n + problemas[key].filter((p) => p.nivel === "error").length,
+    0,
+  );
+
+  const vistas = useRef<Partial<Record<keyof Textos, EditorView>>>({});
+
+  /** Lleva el cursor a una línea (1-based) de un archivo y la centra. */
+  function irALinea(key: keyof Textos, linea: number) {
+    setPestana(key);
+    requestAnimationFrame(() => {
+      const v = vistas.current[key];
+      if (!v) return;
+      const l = v.state.doc.line(Math.min(Math.max(linea, 1), v.state.doc.lines));
+      v.dispatch({ selection: { anchor: l.from }, scrollIntoView: true });
+      v.focus();
+    });
+  }
 
   const sucio =
     !!guardado &&
@@ -168,6 +226,10 @@ export function Kari({ nombre }: { nombre: string }) {
     if (!escribiendo) inputRef.current?.focus();
   }, [escribiendo]);
 
+  useEffect(() => {
+    vistas.current[pestana]?.requestMeasure();
+  }, [pestana]);
+
   // Avisar antes de cerrar con cambios sin guardar.
   useEffect(() => {
     if (!sucio) return;
@@ -177,7 +239,7 @@ export function Kari({ nombre }: { nombre: string }) {
   }, [sucio]);
 
   const guardar = useCallback(async () => {
-    if (!borrador || guardando) return;
+    if (!borrador || guardando || errores > 0) return;
     const enviado = borrador;
     setGuardando(true);
     setGuardarError(null);
@@ -191,8 +253,8 @@ export function Kari({ nombre }: { nombre: string }) {
       if (!ok) {
         const msg = detalle(data, status);
         // El motor antepone el archivo ("agent.yml: …"): ir a esa pestaña.
-        const archivo = ARCHIVOS.find(({ label }) => msg.startsWith(`${label}:`));
-        if (archivo) setPestana(archivo.key);
+        const { archivo } = ubicarErrorMotor(msg);
+        if (archivo) setPestana(archivo);
         return setGuardarError(msg);
       }
       setGuardado(enviado);
@@ -204,7 +266,7 @@ export function Kari({ nombre }: { nombre: string }) {
     } finally {
       setGuardando(false);
     }
-  }, [borrador, guardando, manejarAuth, nombre, cargarVersiones]);
+  }, [borrador, guardando, errores, manejarAuth, nombre, cargarVersiones]);
 
   // Cmd/Ctrl+S guarda.
   useEffect(() => {
@@ -311,7 +373,19 @@ export function Kari({ nombre }: { nombre: string }) {
                     }`}
                   >
                     {label}
-                    {cambiado && <span className="text-amber-400"> •</span>}
+                    {problemas[key].length > 0 ? (
+                      <span
+                        className={`ml-1.5 rounded-full px-1.5 text-[10px] ${
+                          problemas[key].some((p) => p.nivel === "error")
+                            ? "bg-red-500/20 text-red-400"
+                            : "bg-amber-400/20 text-amber-300"
+                        }`}
+                      >
+                        {problemas[key].length}
+                      </span>
+                    ) : (
+                      cambiado && <span className="text-amber-400"> •</span>
+                    )}
                   </button>
                 );
               })}
@@ -325,18 +399,24 @@ export function Kari({ nombre }: { nombre: string }) {
                 base={sucio ? base : null}
                 onElegir={cargarVersion}
               />
-              {sucio && <span className="text-xs text-amber-400">Sin guardar</span>}
+              {sucio && errores === 0 && <span className="text-xs text-amber-400">Sin guardar</span>}
               <button
                 onClick={guardar}
-                disabled={!sucio || guardando}
-                title="Cmd/Ctrl+S"
+                disabled={!sucio || guardando || errores > 0}
+                title={errores > 0 ? "Arreglá los errores marcados en rojo para poder guardar" : "Cmd/Ctrl+S"}
                 className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
-                  sucio
-                    ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
-                    : "bg-zinc-800 text-zinc-500"
+                  errores > 0
+                    ? "bg-red-500/15 text-red-300"
+                    : sucio
+                      ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
+                      : "bg-zinc-800 text-zinc-500"
                 } disabled:cursor-not-allowed`}
               >
-                {guardando ? "Guardando…" : "Guardar"}
+                {guardando
+                  ? "Guardando…"
+                  : errores > 0
+                    ? `Arreglá ${errores === 1 ? "1 error" : `${errores} errores`} para guardar`
+                    : "Guardar"}
               </button>
             </div>
           </div>
@@ -355,9 +435,7 @@ export function Kari({ nombre }: { nombre: string }) {
           )}
 
           {guardarError && (
-            <pre className="max-h-48 shrink-0 overflow-auto whitespace-pre-wrap border-b border-red-900 bg-red-950/40 px-5 py-3 font-mono text-xs text-red-300">
-              {guardarError}
-            </pre>
+            <ErrorGuardar mensaje={guardarError} onIrALinea={irALinea} />
           )}
 
           {cargaError ? (
@@ -370,15 +448,35 @@ export function Kari({ nombre }: { nombre: string }) {
           ) : !borrador ? (
             <div className="flex flex-1 items-center justify-center text-sm text-zinc-500">Cargando…</div>
           ) : (
-            <textarea
-              key={pestana}
-              role="tabpanel"
-              aria-label={ARCHIVOS.find((a) => a.key === pestana)?.label}
-              value={borrador[pestana]}
-              onChange={(e) => setBorrador({ ...borrador, [pestana]: e.target.value })}
-              spellCheck={false}
-              className="min-h-0 flex-1 resize-none bg-zinc-950 px-5 py-4 font-mono text-[13px] leading-relaxed outline-none"
-            />
+            <>
+              {/* Los tres quedan montados para no perder el deshacer de cada archivo. */}
+              {ARCHIVOS.map(({ key, label, tipo }) => (
+                <div
+                  key={key}
+                  role="tabpanel"
+                  aria-label={label}
+                  className={pestana === key ? "min-h-0 flex-1" : "hidden"}
+                >
+                  <EditorArchivo
+                    valor={borrador[key]}
+                    tipo={tipo}
+                    validar={validadores[key]}
+                    onCambio={(v) => setBorrador((b) => (b ? { ...b, [key]: v } : b))}
+                    onVista={(v) => {
+                      vistas.current[key] = v;
+                    }}
+                  />
+                </div>
+              ))}
+              <PanelProblemas
+                problemas={problemas[pestana]}
+                hayTabs={tieneTabsAlInicio(borrador[pestana])}
+                onIr={(linea) => irALinea(pestana, linea)}
+                onArreglarTabs={() =>
+                  setBorrador((b) => (b ? { ...b, [pestana]: arreglarTabs(b[pestana]) } : b))
+                }
+              />
+            </>
           )}
         </section>
 
@@ -455,6 +553,105 @@ export function Kari({ nombre }: { nombre: string }) {
           </form>
         </section>
       </div>
+    </div>
+  );
+}
+
+function PanelProblemas({
+  problemas,
+  hayTabs,
+  onIr,
+  onArreglarTabs,
+}: {
+  problemas: Problema[];
+  hayTabs: boolean;
+  onIr: (linea: number) => void;
+  onArreglarTabs: () => void;
+}) {
+  if (problemas.length === 0) {
+    return (
+      <div className="shrink-0 border-t border-zinc-800 px-5 py-2 text-[11px] text-emerald-400">
+        ✓ Todo bien en este archivo
+        <span className="text-zinc-500"> · Tab y Shift+Tab mueven la sangría; Enter la mantiene.</span>
+      </div>
+    );
+  }
+  const hayErrores = problemas.some((p) => p.nivel === "error");
+  return (
+    <div
+      className={`max-h-44 shrink-0 overflow-y-auto border-t ${
+        hayErrores ? "border-red-900/60 bg-red-950/20" : "border-amber-900/50 bg-amber-950/20"
+      }`}
+    >
+      <div className="flex items-center justify-between px-5 pb-1 pt-2">
+        <span className={`text-xs font-medium ${hayErrores ? "text-red-300" : "text-amber-300"}`}>
+          {problemas.length === 1 ? "1 cosa para revisar" : `${problemas.length} cosas para revisar`} · click
+          para ir a la línea
+        </span>
+        {hayTabs && (
+          <button
+            onClick={onArreglarTabs}
+            className="rounded bg-red-500/20 px-2 py-0.5 text-[11px] text-red-200 hover:bg-red-500/30"
+          >
+            Cambiar tabs por espacios
+          </button>
+        )}
+      </div>
+      <ul className="pb-1.5">
+        {problemas.map((p) => (
+          <li key={`${p.linea}-${p.desde}`}>
+            <button
+              onClick={() => onIr(p.linea)}
+              title={p.tecnico}
+              className="flex w-full gap-3 px-5 py-1 text-left text-xs hover:bg-white/5"
+            >
+              <span
+                className={`w-16 shrink-0 font-mono ${p.nivel === "error" ? "text-red-400" : "text-amber-400"}`}
+              >
+                línea {p.linea}
+              </span>
+              <span className="text-zinc-200">
+                {p.nivel === "aviso" && <span className="text-amber-400">Aviso: </span>}
+                {p.mensaje}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** El 422 del motor: lectura en castellano si la hay, y el texto tal cual. */
+function ErrorGuardar({
+  mensaje,
+  onIrALinea,
+}: {
+  mensaje: string;
+  onIrALinea: (key: keyof Textos, linea: number) => void;
+}) {
+  const { archivo, linea } = ubicarErrorMotor(mensaje);
+  const label = ARCHIVOS.find((a) => a.key === archivo)?.label;
+  const lectura = traducirErrorMotor(mensaje);
+  return (
+    <div className="max-h-56 shrink-0 overflow-auto border-b border-red-900 bg-red-950/40 px-5 py-3">
+      <div className="mb-1.5 flex items-center justify-between gap-3">
+        <span className="text-xs font-medium text-red-300">
+          No se guardó{label ? ` · ${label}` : ""}
+        </span>
+        {archivo && linea && (
+          <button
+            onClick={() => onIrALinea(archivo, linea)}
+            className="rounded bg-red-500/20 px-2 py-0.5 text-[11px] text-red-200 hover:bg-red-500/30"
+          >
+            Ir a la línea {linea}
+          </button>
+        )}
+      </div>
+      {lectura && <p className="mb-2 text-sm text-red-100">{lectura}</p>}
+      <pre className={`whitespace-pre-wrap font-mono text-xs ${lectura ? "text-red-300/60" : "text-red-300"}`}>
+        {limpiarErrorMotor(mensaje)}
+      </pre>
     </div>
   );
 }
