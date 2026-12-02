@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type Textos = { agent_yml: string; memory_yml: string; skill_md: string };
 type Meta = { version_id: number | null; guardado_por: string | null; guardado_en: string | null };
+type Version = { version_id: number; guardado_por: string | null; guardado_en: string };
 type Herramienta = { nombre: string; args: unknown; resultado: unknown };
 
 type Mensaje =
@@ -56,6 +57,13 @@ export function Kari({ nombre }: { nombre: string }) {
   const [guardando, setGuardando] = useState(false);
   const [guardarError, setGuardarError] = useState<string | null>(null);
 
+  // Historial: la primera de la lista es la que contesta la charla.
+  const [versiones, setVersiones] = useState<Version[] | null>(null);
+  const [versionesError, setVersionesError] = useState<string | null>(null);
+  const [trayendo, setTrayendo] = useState<number | null>(null);
+  // Versión cuyos textos se cargaron en el editor (para "volver atrás").
+  const [base, setBase] = useState<number | null>(null);
+
   // Charla: `eventos` es opaco, se manda tal cual y se reemplaza por el que vuelve.
   const [eventos, setEventos] = useState<unknown[] | null>(null);
   const charlaId = useRef(0);
@@ -103,6 +111,18 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }, [manejarAuth]);
 
+  const cargarVersiones = useCallback(async () => {
+    try {
+      const { status, ok, data } = await api("/api/kari/versiones");
+      if (manejarAuth(status)) return;
+      if (!ok) return setVersionesError(detalle(data, status));
+      setVersionesError(null);
+      setVersiones(data);
+    } catch {
+      setVersionesError("No se pudo conectar");
+    }
+  }, [manejarAuth]);
+
   // Pide una charla nueva; sólo toca el estado después de la respuesta.
   const pedirCharla = useCallback(async () => {
     const id = ++charlaId.current;
@@ -125,8 +145,32 @@ export function Kari({ nombre }: { nombre: string }) {
     // Las dos sólo tocan el estado después del await: no hay render en cascada.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     cargarTextos();
+    cargarVersiones();
     pedirCharla();
-  }, [cargarTextos, pedirCharla]);
+  }, [cargarTextos, cargarVersiones, pedirCharla]);
+
+  /** Volver atrás = cargar y guardar: esto sólo trae los textos al editor. */
+  async function cargarVersion(id: number) {
+    if (trayendo !== null) return;
+    if (sucio && !window.confirm("Tenés cambios sin guardar. ¿Reemplazarlos con los textos de esa versión?")) {
+      return;
+    }
+    setTrayendo(id);
+    setVersionesError(null);
+    try {
+      const { status, ok, data } = await api(`/api/kari/versiones/${id}`);
+      if (manejarAuth(status)) return;
+      if (status === 404) return setVersionesError(`La versión v${id} no existe.`);
+      if (!ok) return setVersionesError(detalle(data, status));
+      setBorrador({ agent_yml: data.agent_yml, memory_yml: data.memory_yml, skill_md: data.skill_md });
+      setBase(id);
+      setGuardarError(null);
+    } catch {
+      setVersionesError("No se pudo conectar");
+    } finally {
+      setTrayendo(null);
+    }
+  }
 
   function charlaNueva() {
     setEventos(null);
@@ -167,13 +211,15 @@ export function Kari({ nombre }: { nombre: string }) {
       if (manejarAuth(status)) return;
       if (!ok) return setGuardarError(detalle(data, status));
       setGuardado(enviado);
+      setBase(null);
+      cargarVersiones();
       setMeta({ version_id: data.version_id, guardado_por: nombre || null, guardado_en: new Date().toISOString() });
     } catch {
       setGuardarError("No se pudo conectar");
     } finally {
       setGuardando(false);
     }
-  }, [borrador, guardando, manejarAuth, nombre]);
+  }, [borrador, guardando, manejarAuth, nombre, cargarVersiones]);
 
   // Cmd/Ctrl+S guarda.
   useEffect(() => {
@@ -280,6 +326,21 @@ export function Kari({ nombre }: { nombre: string }) {
               </button>
             </div>
           </div>
+
+          <Historial
+            versiones={versiones}
+            error={versionesError}
+            trayendo={trayendo}
+            base={sucio ? base : null}
+            onElegir={cargarVersion}
+          />
+
+          {sucio && base !== null && versiones?.[0]?.version_id !== base && (
+            <div className="shrink-0 border-b border-zinc-800 bg-amber-400/10 px-5 py-2 text-xs text-amber-300">
+              Textos de v{base} en el editor. Guardá para que la charla conteste con ellos (queda como
+              versión nueva).
+            </div>
+          )}
 
           {guardarError && (
             <pre className="max-h-48 shrink-0 overflow-auto whitespace-pre-wrap border-b border-red-900 bg-red-950/40 px-5 py-3 font-mono text-xs text-red-300">
@@ -388,6 +449,59 @@ export function Kari({ nombre }: { nombre: string }) {
           </form>
         </section>
       </div>
+    </div>
+  );
+}
+
+function Historial({
+  versiones,
+  error,
+  trayendo,
+  base,
+  onElegir,
+}: {
+  versiones: Version[] | null;
+  error: string | null;
+  trayendo: number | null;
+  base: number | null;
+  onElegir: (id: number) => void;
+}) {
+  return (
+    <div className="shrink-0 border-b border-zinc-800 px-4 py-2.5">
+      <div className="mb-1.5 px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+        Historial
+      </div>
+      {error && <p className="mb-1.5 whitespace-pre-wrap px-1 text-xs text-red-400">{error}</p>}
+      {versiones === null ? (
+        !error && <p className="px-1 text-xs text-zinc-500">Cargando…</p>
+      ) : versiones.length === 0 ? (
+        <p className="px-1 text-xs text-zinc-500">Nadie guardó todavía: la charla usa los textos del repo.</p>
+      ) : (
+        <ul className="max-h-28 space-y-0.5 overflow-y-auto">
+          {versiones.map((v, i) => (
+            <li key={v.version_id}>
+              <button
+                onClick={() => onElegir(v.version_id)}
+                disabled={trayendo !== null}
+                className={`flex w-full items-center gap-3 rounded px-2 py-1 text-left text-xs transition-colors hover:bg-zinc-800 disabled:cursor-wait ${
+                  base === v.version_id ? "bg-zinc-800" : ""
+                }`}
+              >
+                <span className="w-10 font-mono text-zinc-200">v{v.version_id}</span>
+                <span className="flex-1 truncate text-zinc-400">
+                  {v.guardado_por ?? "—"} · {formatFecha(v.guardado_en)}
+                </span>
+                {trayendo === v.version_id && <span className="text-zinc-500">cargando…</span>}
+                {i === 0 && (
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+                    actual
+                  </span>
+                )}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
