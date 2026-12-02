@@ -56,6 +56,7 @@ export function Kari({ nombre }: { nombre: string }) {
   const [cargaError, setCargaError] = useState<string | null>(null);
   const [guardando, setGuardando] = useState(false);
   const [guardarError, setGuardarError] = useState<string | null>(null);
+  const [pestana, setPestana] = useState<keyof Textos>("agent_yml");
 
   // Historial: la primera de la lista es la que contesta la charla.
   const [versiones, setVersiones] = useState<Version[] | null>(null);
@@ -209,7 +210,13 @@ export function Kari({ nombre }: { nombre: string }) {
         body: JSON.stringify(enviado),
       });
       if (manejarAuth(status)) return;
-      if (!ok) return setGuardarError(detalle(data, status));
+      if (!ok) {
+        const msg = detalle(data, status);
+        // El motor antepone el archivo ("agent.yml: …"): ir a esa pestaña.
+        const archivo = ARCHIVOS.find(({ label }) => msg.startsWith(`${label}:`));
+        if (archivo) setPestana(archivo.key);
+        return setGuardarError(msg);
+      }
       setGuardado(enviado);
       setBase(null);
       cargarVersiones();
@@ -298,20 +305,42 @@ export function Kari({ nombre }: { nombre: string }) {
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-2">
+      <div className="grid min-h-0 flex-1 grid-cols-[3fr_2fr]">
         {/* Editor */}
         <section className="flex min-h-0 flex-col border-r border-zinc-800">
-          <div className="flex items-center justify-between gap-3 border-b border-zinc-800 px-5 py-2.5">
-            <div className="text-xs text-zinc-500">
-              {meta &&
-                (meta.version_id === null
-                  ? "Textos del repo · nadie guardó todavía"
-                  : `v${meta.version_id}${meta.guardado_por ? ` · ${meta.guardado_por}` : ""}${
-                      meta.guardado_en ? ` · ${formatFecha(meta.guardado_en)}` : ""
-                    }`)}
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-800 pl-2 pr-4">
+            <div role="tablist" className="flex">
+              {ARCHIVOS.map(({ key, label }) => {
+                const activa = pestana === key;
+                const cambiado = !!guardado && !!borrador && guardado[key] !== borrador[key];
+                return (
+                  <button
+                    key={key}
+                    role="tab"
+                    aria-selected={activa}
+                    onClick={() => setPestana(key)}
+                    className={`-mb-px border-b-2 px-3 py-3 font-mono text-xs transition-colors ${
+                      activa
+                        ? "border-zinc-100 text-zinc-100"
+                        : "border-transparent text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {label}
+                    {cambiado && <span className="text-amber-400"> •</span>}
+                  </button>
+                );
+              })}
             </div>
             <div className="flex items-center gap-3">
-              {sucio && <span className="text-xs text-amber-400">Cambios sin guardar</span>}
+              <Historial
+                meta={meta}
+                versiones={versiones}
+                error={versionesError}
+                trayendo={trayendo}
+                base={sucio ? base : null}
+                onElegir={cargarVersion}
+              />
+              {sucio && <span className="text-xs text-amber-400">Sin guardar</span>}
               <button
                 onClick={guardar}
                 disabled={!sucio || guardando}
@@ -327,13 +356,11 @@ export function Kari({ nombre }: { nombre: string }) {
             </div>
           </div>
 
-          <Historial
-            versiones={versiones}
-            error={versionesError}
-            trayendo={trayendo}
-            base={sucio ? base : null}
-            onElegir={cargarVersion}
-          />
+          {versionesError && (
+            <p className="shrink-0 whitespace-pre-wrap border-b border-zinc-800 px-5 py-2 text-xs text-red-400">
+              {versionesError}
+            </p>
+          )}
 
           {sucio && base !== null && versiones?.[0]?.version_id !== base && (
             <div className="shrink-0 border-b border-zinc-800 bg-amber-400/10 px-5 py-2 text-xs text-amber-300">
@@ -358,24 +385,15 @@ export function Kari({ nombre }: { nombre: string }) {
           ) : !borrador ? (
             <div className="flex flex-1 items-center justify-center text-sm text-zinc-500">Cargando…</div>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
-              {ARCHIVOS.map(({ key, label }) => (
-                <label key={key} className="flex min-h-0 flex-1 flex-col gap-1.5">
-                  <span className="font-mono text-xs text-zinc-400">
-                    {label}
-                    {guardado && guardado[key] !== borrador[key] && (
-                      <span className="text-amber-400"> •</span>
-                    )}
-                  </span>
-                  <textarea
-                    value={borrador[key]}
-                    onChange={(e) => setBorrador({ ...borrador, [key]: e.target.value })}
-                    spellCheck={false}
-                    className="min-h-0 flex-1 resize-none rounded-md border border-zinc-800 bg-zinc-900 p-3 font-mono text-xs leading-relaxed outline-none focus:border-zinc-600"
-                  />
-                </label>
-              ))}
-            </div>
+            <textarea
+              key={pestana}
+              role="tabpanel"
+              aria-label={ARCHIVOS.find((a) => a.key === pestana)?.label}
+              value={borrador[pestana]}
+              onChange={(e) => setBorrador({ ...borrador, [pestana]: e.target.value })}
+              spellCheck={false}
+              className="min-h-0 flex-1 resize-none bg-zinc-950 px-5 py-4 font-mono text-[13px] leading-relaxed outline-none"
+            />
           )}
         </section>
 
@@ -454,53 +472,101 @@ export function Kari({ nombre }: { nombre: string }) {
 }
 
 function Historial({
+  meta,
   versiones,
   error,
   trayendo,
   base,
   onElegir,
 }: {
+  meta: Meta | null;
   versiones: Version[] | null;
   error: string | null;
   trayendo: number | null;
   base: number | null;
   onElegir: (id: number) => void;
 }) {
+  const [abierto, setAbierto] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!abierto) return;
+    const click = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setAbierto(false);
+    };
+    const tecla = (e: KeyboardEvent) => e.key === "Escape" && setAbierto(false);
+    document.addEventListener("mousedown", click);
+    document.addEventListener("keydown", tecla);
+    return () => {
+      document.removeEventListener("mousedown", click);
+      document.removeEventListener("keydown", tecla);
+    };
+  }, [abierto]);
+
+  const etiqueta = !meta ? "…" : meta.version_id === null ? "repo" : `v${meta.version_id}`;
+
   return (
-    <div className="shrink-0 border-b border-zinc-800 px-4 py-2.5">
-      <div className="mb-1.5 px-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-        Historial
-      </div>
-      {error && <p className="mb-1.5 whitespace-pre-wrap px-1 text-xs text-red-400">{error}</p>}
-      {versiones === null ? (
-        !error && <p className="px-1 text-xs text-zinc-500">Cargando…</p>
-      ) : versiones.length === 0 ? (
-        <p className="px-1 text-xs text-zinc-500">Nadie guardó todavía: la charla usa los textos del repo.</p>
-      ) : (
-        <ul className="max-h-28 space-y-0.5 overflow-y-auto">
-          {versiones.map((v, i) => (
-            <li key={v.version_id}>
-              <button
-                onClick={() => onElegir(v.version_id)}
-                disabled={trayendo !== null}
-                className={`flex w-full items-center gap-3 rounded px-2 py-1 text-left text-xs transition-colors hover:bg-zinc-800 disabled:cursor-wait ${
-                  base === v.version_id ? "bg-zinc-800" : ""
-                }`}
-              >
-                <span className="w-10 font-mono text-zinc-200">v{v.version_id}</span>
-                <span className="flex-1 truncate text-zinc-400">
-                  {v.guardado_por ?? "—"} · {formatFecha(v.guardado_en)}
-                </span>
-                {trayendo === v.version_id && <span className="text-zinc-500">cargando…</span>}
-                {i === 0 && (
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
-                    actual
-                  </span>
-                )}
-              </button>
-            </li>
-          ))}
-        </ul>
+    <div ref={ref} className="relative">
+      <button
+        onClick={() => setAbierto((a) => !a)}
+        aria-expanded={abierto}
+        className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors hover:bg-zinc-800 ${
+          error ? "border-red-900 text-red-400" : "border-zinc-800 text-zinc-300"
+        }`}
+      >
+        <span className="font-mono">{etiqueta}</span>
+        {meta?.version_id !== null && meta && <span className="text-emerald-400">actual</span>}
+        <span className="text-zinc-500">▾</span>
+      </button>
+
+      {abierto && (
+        <div className="absolute right-0 top-full z-10 mt-1 w-80 rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 shadow-xl">
+          <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+            Historial
+          </div>
+          {versiones === null ? (
+            <p className="px-2 py-1 text-xs text-zinc-500">{error ? "No se pudo cargar." : "Cargando…"}</p>
+          ) : versiones.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-zinc-500">
+              Nadie guardó todavía: la charla usa los textos del repo.
+            </p>
+          ) : (
+            <ul className="max-h-80 space-y-0.5 overflow-y-auto">
+              {versiones.map((v, i) => (
+                <li key={v.version_id}>
+                  <button
+                    onClick={() => {
+                      setAbierto(false);
+                      onElegir(v.version_id);
+                    }}
+                    disabled={trayendo !== null}
+                    className={`flex w-full items-center gap-3 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-zinc-800 disabled:cursor-wait ${
+                      base === v.version_id ? "bg-zinc-800" : ""
+                    }`}
+                  >
+                    <span className="w-10 font-mono text-zinc-200">v{v.version_id}</span>
+                    <span className="flex-1 truncate text-zinc-400">
+                      {v.guardado_por ?? "—"} · {formatFecha(v.guardado_en)}
+                    </span>
+                    {i === 0 && (
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400">
+                        actual
+                      </span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="border-t border-zinc-800 px-2 pb-1 pt-2 text-[11px] text-zinc-500">
+            Elegir una versión la trae al editor. Guardar la vuelve la actual.
+          </p>
+        </div>
+      )}
+      {trayendo !== null && (
+        <span className="absolute right-0 top-full mt-1 whitespace-nowrap text-[11px] text-zinc-500">
+          trayendo v{trayendo}…
+        </span>
       )}
     </div>
   );
