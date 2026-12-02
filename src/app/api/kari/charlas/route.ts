@@ -1,5 +1,6 @@
 import { forward } from "@/lib/backend";
 
-export async function POST() {
-  return forward("POST", "/venusitas/crm/kari-v3/charlas");
+// Body: { disparador } — el primer mensaje de la clienta, que abre la charla.
+export async function POST(request: Request) {
+  return forward("POST", "/venusitas/crm/kari-v3/charlas", await request.text());
 }

@@ -69,8 +69,6 @@ export function Kari({ nombre }: { nombre: string }) {
   const [eventos, setEventos] = useState<unknown[] | null>(null);
   const charlaId = useRef(0);
   const [mensajes, setMensajes] = useState<Mensaje[]>([]);
-  const [charlaError, setCharlaError] = useState<string | null>(null);
-  const [iniciando, setIniciando] = useState(true);
   const [escribiendo, setEscribiendo] = useState(false);
   const [input, setInput] = useState("");
   const finRef = useRef<HTMLDivElement>(null);
@@ -124,31 +122,12 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }, [manejarAuth]);
 
-  // Pide una charla nueva; sólo toca el estado después de la respuesta.
-  const pedirCharla = useCallback(async () => {
-    const id = ++charlaId.current;
-    try {
-      const { status, ok, data } = await api("/api/kari/charlas", { method: "POST" });
-      if (id !== charlaId.current) return;
-      if (manejarAuth(status)) return;
-      if (status === 409) return setCharlaError("La cuenta de Paula no tiene ficha vigente.");
-      if (!ok) return setCharlaError(detalle(data, status));
-      setEventos(data.eventos);
-      setMensajes([{ id: nextId++, de: "kari", textos: data.textos, bienvenida: true }]);
-    } catch {
-      if (id === charlaId.current) setCharlaError("No se pudo conectar");
-    } finally {
-      if (id === charlaId.current) setIniciando(false);
-    }
-  }, [manejarAuth]);
-
   useEffect(() => {
     // Las dos sólo tocan el estado después del await: no hay render en cascada.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     cargarTextos();
     cargarVersiones();
-    pedirCharla();
-  }, [cargarTextos, cargarVersiones, pedirCharla]);
+  }, [cargarTextos, cargarVersiones]);
 
   /** Volver atrás = cargar y guardar: esto sólo trae los textos al editor. */
   async function cargarVersion(id: number) {
@@ -173,13 +152,12 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }
 
+  /** Vacía la charla: el próximo mensaje vuelve a ser un disparador. */
   function charlaNueva() {
+    charlaId.current++; // descarta una respuesta que esté en camino
     setEventos(null);
     setMensajes([]);
-    setCharlaError(null);
     setEscribiendo(false);
-    setIniciando(true);
-    pedirCharla();
   }
 
   useEffect(() => {
@@ -242,21 +220,28 @@ export function Kari({ nombre }: { nombre: string }) {
 
   async function enviar() {
     const texto = input.trim();
-    if (!texto || escribiendo || !eventos) return;
+    if (!texto || escribiendo) return;
     const id = charlaId.current;
+    // Sin log, la charla todavía no existe: este mensaje es el disparador que la abre.
+    const abre = eventos === null;
     setInput("");
     setMensajes((m) => [...m, { id: nextId++, de: "martin", texto }]);
     setEscribiendo(true);
     let respuesta: Mensaje;
     try {
-      const { status, ok, data } = await api("/api/kari/turno", {
+      const { status, ok, data } = await api(abre ? "/api/kari/charlas" : "/api/kari/turno", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ eventos, mensaje: texto }),
+        body: JSON.stringify(abre ? { disparador: texto } : { eventos, mensaje: texto }),
       });
       if (id !== charlaId.current) return;
       if (manejarAuth(status)) return;
-      if (ok) {
+      if (ok && abre) {
+        setEventos(data.eventos);
+        respuesta = { id: nextId++, de: "kari", textos: data.textos ?? [], bienvenida: true };
+      } else if (abre && status === 409) {
+        respuesta = { id: nextId++, de: "kari", textos: [], error: "La cuenta de Paula no tiene ficha vigente." };
+      } else if (ok) {
         setEventos(data.eventos);
         respuesta = {
           id: nextId++,
@@ -405,7 +390,7 @@ export function Kari({ nombre }: { nombre: string }) {
             </span>
             <button
               onClick={charlaNueva}
-              disabled={iniciando}
+              disabled={mensajes.length === 0}
               className="rounded-md border border-zinc-700 px-3 py-1.5 text-sm hover:bg-zinc-800 disabled:opacity-50"
             >
               Charla nueva
@@ -414,9 +399,12 @@ export function Kari({ nombre }: { nombre: string }) {
 
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
             <div className="space-y-4">
-              {iniciando && <p className="text-sm text-zinc-500">Arrancando charla…</p>}
-              {charlaError && (
-                <p className="whitespace-pre-wrap text-sm text-red-400">{charlaError}</p>
+              {mensajes.length === 0 && !escribiendo && (
+                <p className="pt-10 text-center text-sm text-zinc-500">
+                  Escribí como si fueras una clienta que llega por WhatsApp.
+                  <br />
+                  Tu primer mensaje abre la charla y Kari contesta con la bienvenida.
+                </p>
               )}
               {mensajes.map((m) =>
                 m.de === "martin" ? (
@@ -451,7 +439,7 @@ export function Kari({ nombre }: { nombre: string }) {
                   enviar();
                 }
               }}
-              disabled={escribiendo || !eventos}
+              disabled={escribiendo}
               maxLength={2000}
               rows={2}
               placeholder="Escribile a Kari como si fueras una clienta…"
@@ -459,7 +447,7 @@ export function Kari({ nombre }: { nombre: string }) {
             />
             <button
               type="submit"
-              disabled={!input.trim() || escribiendo || !eventos}
+              disabled={!input.trim() || escribiendo}
               className="rounded-lg bg-zinc-100 px-4 text-sm font-medium text-zinc-900 disabled:opacity-40"
             >
               Enviar
