@@ -20,6 +20,18 @@ import {
 type Textos = { agent_yml: string; memory_yml: string; skill_md: string };
 type Meta = { version_id: number | null; guardado_por: string | null; guardado_en: string | null };
 type Version = { version_id: number; guardado_por: string | null; guardado_en: string };
+type Ficha = {
+  version_no: number;
+  secciones: {
+    id: number;
+    titulo: string;
+    seccion: string;
+    data: { clave: string; valor: unknown }[];
+    texts: { campo: string; texto: string }[];
+  }[];
+  notas: { seccion: string; motivo: string; texto: string }[];
+  bienvenida: string;
+};
 type Herramienta = { nombre: string; args: unknown; resultado: unknown };
 
 type Mensaje =
@@ -88,6 +100,11 @@ export function Kari({ nombre }: { nombre: string }) {
   const [mensajes, setMensajes] = useState<Mensaje[]>([]);
   const [escribiendo, setEscribiendo] = useState(false);
   const [input, setInput] = useState("");
+  const [panel, setPanel] = useState<"charla" | "ficha">("charla");
+  // La ficha con la que nace la charla: se vuelve a pedir cada vez que se abre una.
+  const [ficha, setFicha] = useState<Ficha | null>(null);
+  const [fichaError, setFichaError] = useState<string | null>(null);
+  const fichaPedido = useRef(0);
   const finRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -180,12 +197,30 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }, [manejarAuth]);
 
+  const cargarFicha = useCallback(async () => {
+    const pedido = ++fichaPedido.current;
+    try {
+      const { status, ok, data } = await api("/api/kari/ficha");
+      if (pedido !== fichaPedido.current) return;
+      if (manejarAuth(status)) return;
+      if (!ok) {
+        setFicha(null);
+        return setFichaError(status === 409 ? "La cuenta de Paula no tiene ficha vigente." : detalle(data, status));
+      }
+      setFichaError(null);
+      setFicha(data);
+    } catch {
+      if (pedido === fichaPedido.current) setFichaError("No se pudo conectar");
+    }
+  }, [manejarAuth]);
+
   useEffect(() => {
-    // Las dos sólo tocan el estado después del await: no hay render en cascada.
+    // Las tres sólo tocan el estado después del await: no hay render en cascada.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     cargarTextos();
     cargarVersiones();
-  }, [cargarTextos, cargarVersiones]);
+    cargarFicha();
+  }, [cargarTextos, cargarVersiones, cargarFicha]);
 
   /** Volver atrás = cargar y guardar: esto sólo trae los textos al editor. */
   async function cargarVersion(id: number) {
@@ -216,6 +251,7 @@ export function Kari({ nombre }: { nombre: string }) {
     setEventos(null);
     setMensajes([]);
     setEscribiendo(false);
+    cargarFicha();
   }
 
   useEffect(() => {
@@ -289,6 +325,7 @@ export function Kari({ nombre }: { nombre: string }) {
     setInput("");
     setMensajes((m) => [...m, { id: nextId++, de: "martin", texto }]);
     setEscribiendo(true);
+    if (abre) cargarFicha(); // la ficha con la que nace esta charla
     let respuesta: Mensaje;
     try {
       const { status, ok, data } = await api(abre ? "/api/kari/charlas" : "/api/kari/turno", {
@@ -483,9 +520,24 @@ export function Kari({ nombre }: { nombre: string }) {
         {/* Charla */}
         <section className="flex min-h-0 flex-col">
           <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-2.5">
-            <span className="text-xs text-zinc-500">
-              Charla con la ficha de Paula · contesta con lo guardado
-            </span>
+            <div className="flex gap-1">
+              {(
+                [
+                  ["charla", "Charla"],
+                  ["ficha", ficha ? `Ficha de Paula · v${ficha.version_no}` : "Ficha de Paula"],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => setPanel(k)}
+                  className={`rounded-md px-3 py-1.5 text-sm ${
+                    panel === k ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button
               onClick={charlaNueva}
               disabled={mensajes.length === 0}
@@ -495,7 +547,9 @@ export function Kari({ nombre }: { nombre: string }) {
             </button>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+          {panel === "ficha" && <FichaPaula ficha={ficha} error={fichaError} onReintentar={cargarFicha} />}
+
+          <div className={`min-h-0 flex-1 overflow-y-auto px-5 py-5 ${panel === "charla" ? "" : "hidden"}`}>
             <div className="space-y-4">
               {mensajes.length === 0 && !escribiendo && (
                 <p className="pt-10 text-center text-sm text-zinc-500">
@@ -525,7 +579,7 @@ export function Kari({ nombre }: { nombre: string }) {
               e.preventDefault();
               enviar();
             }}
-            className="flex gap-2 border-t border-zinc-800 px-5 py-4"
+            className={`flex gap-2 border-t border-zinc-800 px-5 py-4 ${panel === "charla" ? "" : "hidden"}`}
           >
             <textarea
               ref={inputRef}
@@ -553,6 +607,98 @@ export function Kari({ nombre }: { nombre: string }) {
           </form>
         </section>
       </div>
+    </div>
+  );
+}
+
+function valorLegible(v: unknown): string {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "boolean") return v ? "sí" : "no";
+  if (typeof v === "string" || typeof v === "number") return String(v);
+  if (Array.isArray(v) && v.every((x) => typeof x !== "object" || x === null)) return v.join(", ");
+  return JSON.stringify(v, null, 2);
+}
+
+function etiqueta(clave: string) {
+  const t = clave.replaceAll("_", " ");
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+/** Lo que Kari sabe de Paula al abrir una charla. Sólo lectura. */
+function FichaPaula({
+  ficha,
+  error,
+  onReintentar,
+}: {
+  ficha: Ficha | null;
+  error: string | null;
+  onReintentar: () => void;
+}) {
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 text-sm">
+      {error ? (
+        <div className="space-y-3">
+          <p className="whitespace-pre-wrap text-red-400">{error}</p>
+          <button onClick={onReintentar} className="rounded-md border border-zinc-700 px-3 py-1.5 hover:bg-zinc-800">
+            Reintentar
+          </button>
+        </div>
+      ) : !ficha ? (
+        <p className="text-zinc-500">Cargando la ficha…</p>
+      ) : (
+        <div className="space-y-6">
+          <p className="text-xs leading-relaxed text-zinc-500">
+            Ficha vigente v{ficha.version_no}. No se edita acá: se cambia en la app de la profesional. Una charla
+            abierta sigue con la ficha con la que nació; para usar una nueva, tocá Charla nueva.
+          </p>
+
+          {ficha.bienvenida && (
+            <div>
+              <h3 className="mb-1.5 text-xs font-medium uppercase tracking-wide text-zinc-500">Bienvenida</h3>
+              <p className="whitespace-pre-wrap rounded-lg bg-zinc-900 px-3 py-2 text-zinc-200">{ficha.bienvenida}</p>
+            </div>
+          )}
+
+          {ficha.secciones.map((s) => (
+            <section key={s.id} className="border-t border-zinc-800 pt-4">
+              <h3 className="mb-2 font-medium text-zinc-100">{s.titulo}</h3>
+              {s.data.length === 0 && s.texts.length === 0 && <p className="text-zinc-600">Vacía.</p>}
+              {s.data.length > 0 && (
+                <dl className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-3 gap-y-1">
+                  {s.data.map((d) => (
+                    <div key={d.clave} className="contents">
+                      <dt className="text-zinc-500">{etiqueta(d.clave)}</dt>
+                      <dd className="whitespace-pre-wrap break-words text-zinc-200">{valorLegible(d.valor)}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+              {s.texts.map((t) => (
+                <div key={t.campo} className="mt-3">
+                  <p className="text-xs text-zinc-500">{etiqueta(t.campo)}</p>
+                  <p className="whitespace-pre-wrap text-zinc-300">{t.texto}</p>
+                </div>
+              ))}
+            </section>
+          ))}
+
+          {ficha.notas.length > 0 && (
+            <section className="border-t border-zinc-800 pt-4">
+              <h3 className="mb-2 font-medium text-zinc-100">Notas</h3>
+              <ul className="space-y-2">
+                {ficha.notas.map((n, i) => (
+                  <li key={i} className="rounded-lg bg-zinc-900 px-3 py-2">
+                    <p className="text-xs text-zinc-500">
+                      {n.seccion} · {n.motivo}
+                    </p>
+                    <p className="whitespace-pre-wrap text-zinc-300">{n.texto}</p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      )}
     </div>
   );
 }
