@@ -455,3 +455,113 @@ export function traducirErrorMotor(msg: string): string | null {
   }
   return null;
 }
+
+// ---- cuestionario de Paula ------------------------------------------------
+
+// Los campos de CuestionarioRevision (talos_backend · src/api/schemas/
+// cuestionario_schema.py). El modelo prohíbe claves de más.
+const CUESTIONARIO_KEYS = [
+  "nombre_publico", "presentacion_personal", "mencionar_formacion_experiencia", "servicio",
+  "adicional_por_domicilio", "adicional_por_hotel", "medios_de_pago", "pide_sena", "politica_cancelacion",
+  "atiende_en_su_espacio", "atiende_a_domicilio", "politica_zona_lindera", "atiende_en_hoteles",
+  "horarios_de_atencion", "anticipacion_minima_minutos", "acepta_turnos_mismo_dia",
+  "tiempo_entre_clientes_minutos", "horario_no_molestar", "recibe_resumen_inicio_jornada", "atiende_a",
+  "pregunta_la_edad", "politica_cliente_agresivo", "politica_cliente_no_pago",
+  "politica_cliente_falto_sin_aviso", "politica_cliente_alerta_otra", "acepta_turnos_para_dos_personas",
+  "acepta_turnos_para_tres_o_mas_personas", "acepta_reservas_para_otra_persona",
+  "permite_extender_sesion_con_disponibilidad", "permite_cambiar_turno_confirmado", "publicacion_principal",
+  "lugares_donde_publica", "preguntas_frecuentes", "responsable_enviar_direccion",
+  "datos_a_enviar_al_confirmar", "recordatorio_previo_del_turno",
+];
+// CuestionarioPrivado: no viajan en el YAML y se conservan solos al guardar.
+const PRIVADOS = ["direccion_exacta_espacio", "indicaciones_llegada_espacio"];
+
+/**
+ * Lo que se puede ver sin el modelo: YAML sano, un mapa, y sólo claves del
+ * formulario arriba de todo. Lo de adentro (tipos, valores, zonas) lo juzga
+ * el backend y vuelve como 422.
+ */
+export function validarCuestionario(texto: string): Problema[] {
+  const c = new Colector(texto);
+  if (!texto.trim()) {
+    c.agregar(0, 1, "El cuestionario está vacío.");
+    return c.lista;
+  }
+  const doc = parsear(texto, c);
+  if (!doc) return c.lista;
+  const raiz = doc.contents;
+  if (!isMap(raiz)) {
+    c.enNodo(raiz as Node, "El cuestionario es una lista de «clave: valor», una por línea, sin sangría arriba de todo.");
+    return c.lista;
+  }
+  for (const par of raiz.items) {
+    const k = claveDe(par);
+    if (PRIVADOS.includes(k))
+      c.enNodo(par.key as Node, `«${k}» es privado: no va en este texto y se conserva solo. Borrá esta parte.`);
+    else if (!CUESTIONARIO_KEYS.includes(k))
+      c.enNodo(par.key as Node, `«${k}» no es una pregunta del cuestionario.${sugerir(k, CUESTIONARIO_KEYS)}`);
+  }
+  return c.lista;
+}
+
+export type ErrorCuestionario = { donde: string; linea: number | null; mensaje: string };
+
+const PYDANTIC: [RegExp, (m: RegExpExecArray) => string][] = [
+  [/\[type=extra_forbidden/, () => "No es un campo que exista acá: revisá cómo está escrito o borralo."],
+  [/\[type=missing/, () => "Falta este dato."],
+  [/\[type=bool_(type|parsing)/, () => "Tiene que ser true o false."],
+  [/\[type=int_(type|parsing|from_float)/, () => "Tiene que ser un número entero, sin comillas."],
+  [/\[type=(float|decimal)_(type|parsing)/, () => "Tiene que ser un número, sin comillas ni $."],
+  [/\[type=string_type/, () => "Tiene que ser texto (si es un número o true/false, ponelo entre comillas)."],
+  [/\[type=(list|tuple)_type/, () => "Tiene que ser una lista: una línea por elemento, empezando con «- »."],
+  [/\[type=(model|dict)_type/, () => "Tiene que llevar sus datos abajo («clave: valor»), indentados."],
+  [/Input should be ((?:'[^']*'(?:, | or )?)+)/, (m) => `Sólo vale: ${m[1].replace(/'/g, "«").replace(/« ?(, | or )/g, (_, sep) => `»${sep === " or " ? " o " : ", "}`).replace(/«$/, "»")}.`],
+  [/greater than or equal to (\S+)/, (m) => `Tiene que ser ${m[1]} o más.`],
+  [/greater than (\S+)/, (m) => `Tiene que ser más que ${m[1]}.`],
+  [/less than or equal to (\S+)/, (m) => `Tiene que ser ${m[1]} o menos.`],
+  [/at least (\d+) (character|item)/, (m) => `Tiene que tener al menos ${m[1]} ${m[2] === "item" ? "elemento(s)" : "letra(s)"}.`],
+  [/at most (\d+) (character|item)/, (m) => `Puede tener como mucho ${m[1]} ${m[2] === "item" ? "elemento(s)" : "letra(s)"}.`],
+];
+
+/** La línea donde está (o estaría) ese lugar del YAML. */
+function lineaDeCamino(doc: Document, texto: string, donde: string): number | null {
+  const camino = donde.split(".").map((p) => (/^\d+$/.test(p) ? Number(p) : p));
+  // Si el campo no está (falta, o pydantic agrega un sufijo), sube hasta uno que sí.
+  for (let i = camino.length; i > 0; i--) {
+    const padre = i > 1 ? doc.getIn(camino.slice(0, i - 1), true) : doc.contents;
+    let nodo: unknown = null;
+    if (isMap(padre)) nodo = padre.items.find((x) => claveDe(x) === String(camino[i - 1]))?.key ?? null;
+    else if (isSeq(padre) && typeof camino[i - 1] === "number") nodo = padre.items[camino[i - 1] as number] ?? null;
+    const r = (nodo as Node | null)?.range;
+    if (r) return lineaDe(texto, r[0]);
+  }
+  return null;
+}
+
+/**
+ * Un 422 del cuestionario leído en castellano, error por error y con su línea:
+ * «YAML inválido … line N» o la lista de pydantic («servicio.extras.0.precio»
+ * y, debajo, qué le pasa). Vacío si el mensaje no tiene esa forma.
+ */
+export function erroresCuestionario(msg: string, texto: string): ErrorCuestionario[] {
+  if (msg.startsWith("YAML inválido")) {
+    const l = /line (\d+)/.exec(msg);
+    return [{ donde: "YAML", linea: l ? Number(l[1]) : null, mensaje: "El formato YAML está roto (sangría, « : » o comillas)." }];
+  }
+  if (!/validation errors? for/.test(msg)) return [];
+  const doc = parseDocument(texto);
+  const lineas = msg.split("\n");
+  const out: ErrorCuestionario[] = [];
+  for (let i = 0; i < lineas.length; i++) {
+    const donde = lineas[i];
+    if (!/^[A-Za-z_][\w.\-\[\]]*$/.test(donde) || / for /.test(donde)) continue; // la ubicación va sola, sin sangría
+    const detalle = lineas[i + 1]?.trim() ?? "";
+    const t = PYDANTIC.find(([re]) => re.test(detalle));
+    out.push({
+      donde,
+      linea: lineaDeCamino(doc, texto, donde),
+      mensaje: t ? t[1](t[0].exec(detalle)!) : detalle.replace(/ \[type=.*$/, ""),
+    });
+  }
+  return out;
+}

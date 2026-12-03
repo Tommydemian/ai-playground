@@ -11,13 +11,17 @@ import {
   tieneTabsAlInicio,
   traducirErrorMotor,
   ubicarErrorMotor,
+  erroresCuestionario,
   validarAgent,
+  validarCuestionario,
   validarMemory,
   validarSkill,
   type Problema,
 } from "@/lib/validar";
 
 type Textos = { agent_yml: string; memory_yml: string; skill_md: string };
+type Pestana = keyof Textos | "cuestionario";
+type Cuestionario = { revision_no: number | null; yaml: string };
 type Meta = { version_id: number | null; guardado_por: string | null; guardado_en: string | null };
 type Version = { version_id: number; guardado_por: string | null; guardado_en: string };
 type Ficha = {
@@ -85,7 +89,17 @@ export function Kari({ nombre }: { nombre: string }) {
   const [cargaError, setCargaError] = useState<string | null>(null);
   const [guardando, setGuardando] = useState(false);
   const [guardarError, setGuardarError] = useState<string | null>(null);
-  const [pestana, setPestana] = useState<keyof Textos>("agent_yml");
+  const [pestana, setPestana] = useState<Pestana>("agent_yml");
+  // La última pestaña de texto, para lo que cuelga de ella cuando se mira el cuestionario.
+  const archivo: keyof Textos = pestana === "cuestionario" ? "agent_yml" : pestana;
+
+  // Cuestionario de Paula: va aparte de los textos, con su propio Guardar.
+  const [cuestGuardado, setCuestGuardado] = useState<Cuestionario | null>(null);
+  const [cuestBorrador, setCuestBorrador] = useState<string | null>(null);
+  const [cuestCargaError, setCuestCargaError] = useState<string | null>(null);
+  const [generando, setGenerando] = useState(false);
+  const [cuestError, setCuestError] = useState<{ status: number; mensaje: string; yaml: string } | null>(null);
+  const [fichaLista, setFichaLista] = useState<number | null>(null);
 
   // Historial: la primera de la lista es la que contesta la charla.
   const [versiones, setVersiones] = useState<Version[] | null>(null);
@@ -135,10 +149,17 @@ export function Kari({ nombre }: { nombre: string }) {
     0,
   );
 
-  const vistas = useRef<Partial<Record<keyof Textos, EditorView>>>({});
+  const cuestProblemas = useMemo(
+    () => (cuestBorrador === null ? [] : validarCuestionario(cuestBorrador)),
+    [cuestBorrador],
+  );
+  const cuestErrores = cuestProblemas.filter((p) => p.nivel === "error").length;
+  const cuestSucio = !!cuestGuardado && cuestBorrador !== null && cuestBorrador !== cuestGuardado.yaml;
+
+  const vistas = useRef<Partial<Record<Pestana, EditorView>>>({});
 
   /** Lleva el cursor a una línea (1-based) de un archivo y la centra. */
-  function irALinea(key: keyof Textos, linea: number) {
+  function irALinea(key: Pestana, linea: number) {
     setPestana(key);
     requestAnimationFrame(() => {
       const v = vistas.current[key];
@@ -214,13 +235,55 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }, [manejarAuth]);
 
+  const cargarCuestionario = useCallback(async () => {
+    try {
+      const { status, ok, data } = await api("/api/kari/cuestionario");
+      if (manejarAuth(status)) return;
+      if (!ok)
+        return setCuestCargaError(status === 409 ? "La cuenta de Paula no tiene cuestionario." : detalle(data, status));
+      setCuestCargaError(null);
+      setCuestGuardado({ revision_no: data.revision_no, yaml: data.yaml });
+      setCuestBorrador(data.yaml);
+    } catch {
+      setCuestCargaError("No se pudo conectar");
+    }
+  }, [manejarAuth]);
+
+  /**
+   * Revisión nueva → Redactor → ficha aceptada; tarda hasta 30 s. El 422 no
+   * escribe nada; el 503 deja el cuestionario guardado y la ficha de antes.
+   */
+  const guardarCuestionario = useCallback(async () => {
+    if (cuestBorrador === null || generando || cuestErrores > 0) return;
+    const enviado = cuestBorrador;
+    setGenerando(true);
+    setCuestError(null);
+    setFichaLista(null);
+    try {
+      const { status, ok, data } = await api("/api/kari/cuestionario", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ yaml: enviado }),
+      });
+      if (manejarAuth(status)) return;
+      if (!ok) return setCuestError({ status, mensaje: detalle(data, status), yaml: enviado });
+      setFichaLista(data.ficha_version_no);
+      await Promise.all([cargarCuestionario(), cargarFicha()]);
+    } catch {
+      setCuestError({ status: 0, mensaje: "No se pudo conectar", yaml: enviado });
+    } finally {
+      setGenerando(false);
+    }
+  }, [cuestBorrador, generando, cuestErrores, manejarAuth, cargarCuestionario, cargarFicha]);
+
   useEffect(() => {
-    // Las tres sólo tocan el estado después del await: no hay render en cascada.
+    // Las cuatro sólo tocan el estado después del await: no hay render en cascada.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     cargarTextos();
     cargarVersiones();
     cargarFicha();
-  }, [cargarTextos, cargarVersiones, cargarFicha]);
+    cargarCuestionario();
+  }, [cargarTextos, cargarVersiones, cargarFicha, cargarCuestionario]);
 
   /** Volver atrás = cargar y guardar: esto sólo trae los textos al editor. */
   async function cargarVersion(id: number) {
@@ -268,11 +331,11 @@ export function Kari({ nombre }: { nombre: string }) {
 
   // Avisar antes de cerrar con cambios sin guardar.
   useEffect(() => {
-    if (!sucio) return;
+    if (!sucio && !cuestSucio && !generando) return;
     const h = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener("beforeunload", h);
     return () => window.removeEventListener("beforeunload", h);
-  }, [sucio]);
+  }, [sucio, cuestSucio, generando]);
 
   const guardar = useCallback(async () => {
     if (!borrador || guardando || errores > 0) return;
@@ -309,12 +372,14 @@ export function Kari({ nombre }: { nombre: string }) {
     const h = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
-        if (sucio) guardar();
+        if (pestana === "cuestionario") {
+          if (cuestSucio) guardarCuestionario();
+        } else if (sucio) guardar();
       }
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [guardar, sucio]);
+  }, [guardar, sucio, pestana, cuestSucio, guardarCuestionario]);
 
   async function enviar() {
     const texto = input.trim();
@@ -426,7 +491,62 @@ export function Kari({ nombre }: { nombre: string }) {
                   </button>
                 );
               })}
+              <span className="mx-2 my-3 w-px bg-zinc-800" />
+              <button
+                role="tab"
+                aria-selected={pestana === "cuestionario"}
+                onClick={() => setPestana("cuestionario")}
+                title="Lo que Paula contestó: de acá sale la ficha que lee Kari"
+                className={`-mb-px border-b-2 px-3 py-3 font-mono text-xs transition-colors ${
+                  pestana === "cuestionario"
+                    ? "border-zinc-100 text-zinc-100"
+                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                cuestionario
+                {cuestProblemas.length > 0 ? (
+                  <span
+                    className={`ml-1.5 rounded-full px-1.5 text-[10px] ${
+                      cuestErrores > 0 ? "bg-red-500/20 text-red-400" : "bg-amber-400/20 text-amber-300"
+                    }`}
+                  >
+                    {cuestProblemas.length}
+                  </span>
+                ) : (
+                  cuestSucio && <span className="text-amber-400"> •</span>
+                )}
+              </button>
             </div>
+            {pestana === "cuestionario" ? (
+              <div className="flex items-center gap-3">
+                {cuestGuardado?.revision_no != null && (
+                  <span className="font-mono text-xs text-zinc-500">revisión {cuestGuardado.revision_no}</span>
+                )}
+                {cuestSucio && cuestErrores === 0 && !generando && (
+                  <span className="text-xs text-amber-400">Sin guardar</span>
+                )}
+                <button
+                  onClick={guardarCuestionario}
+                  disabled={!cuestSucio || generando || cuestErrores > 0}
+                  title={cuestErrores > 0 ? "Arreglá los errores marcados en rojo para poder guardar" : "Cmd/Ctrl+S"}
+                  className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
+                    generando
+                      ? "bg-zinc-800 text-zinc-300"
+                      : cuestErrores > 0
+                        ? "bg-red-500/15 text-red-300"
+                        : cuestSucio
+                          ? "bg-amber-400 text-zinc-950 hover:bg-amber-300"
+                          : "bg-zinc-800 text-zinc-500"
+                  } disabled:cursor-not-allowed`}
+                >
+                  {generando
+                    ? "Generando ficha…"
+                    : cuestErrores > 0
+                      ? `Arreglá ${cuestErrores === 1 ? "1 error" : `${cuestErrores} errores`} para guardar`
+                      : "Guardar"}
+                </button>
+              </div>
+            ) : (
             <div className="flex items-center gap-3">
               <Historial
                 meta={meta}
@@ -456,7 +576,91 @@ export function Kari({ nombre }: { nombre: string }) {
                     : "Guardar"}
               </button>
             </div>
+            )}
           </div>
+
+          {/* Cuestionario de Paula */}
+          <div className={pestana === "cuestionario" ? "contents" : "hidden"}>
+            <p className="shrink-0 border-b border-zinc-800 px-5 py-2 text-xs text-zinc-500">
+              De acá sale la ficha de Paula: las tools de Kari leen precios, zonas y horarios. Guardar genera una
+              ficha nueva. La dirección exacta y cómo llegar no están acá y se conservan solas.
+            </p>
+            {generando && (
+              <p className="shrink-0 border-b border-zinc-800 bg-zinc-900 px-5 py-2 text-xs text-zinc-300">
+                Guardando el cuestionario y armando la ficha nueva. Puede tardar hasta 30 segundos…
+              </p>
+            )}
+            {fichaLista !== null && !generando && (
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-emerald-900 bg-emerald-950/40 px-5 py-2 text-xs text-emerald-300">
+                <span>Ficha v{fichaLista} lista: abrí una charla nueva para usarla.</span>
+                <div className="flex gap-2">
+                  {mensajes.length > 0 && (
+                    <button
+                      onClick={() => {
+                        charlaNueva();
+                        setPanel("charla");
+                        setFichaLista(null);
+                      }}
+                      className="rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-200 hover:bg-emerald-500/30"
+                    >
+                      Charla nueva
+                    </button>
+                  )}
+                  <button onClick={() => setFichaLista(null)} className="text-emerald-500 hover:text-emerald-300">
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+            {cuestError && (
+              <ErrorCuestionarioPanel
+                error={cuestError}
+                generando={generando}
+                onReintentar={guardarCuestionario}
+                onIrALinea={(l) => irALinea("cuestionario", l)}
+              />
+            )}
+            {cuestCargaError ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 text-sm text-red-400">
+                <p className="whitespace-pre-wrap">{cuestCargaError}</p>
+                <button
+                  onClick={() => {
+                    setCuestCargaError(null);
+                    cargarCuestionario();
+                  }}
+                  className="text-zinc-300 underline"
+                >
+                  Reintentar
+                </button>
+              </div>
+            ) : cuestBorrador === null ? (
+              <div className="flex flex-1 items-center justify-center text-sm text-zinc-500">Cargando…</div>
+            ) : (
+              <>
+                <div role="tabpanel" aria-label="cuestionario" className="min-h-0 flex-1">
+                  <EditorArchivo
+                    valor={cuestBorrador}
+                    tipo="yaml"
+                    validar={validarCuestionario}
+                    soloLectura={generando}
+                    onCambio={setCuestBorrador}
+                    onVista={(v) => {
+                      vistas.current.cuestionario = v;
+                    }}
+                  />
+                </div>
+                <PanelProblemas
+                  problemas={cuestProblemas}
+                  hayTabs={tieneTabsAlInicio(cuestBorrador)}
+                  onIr={(linea) => irALinea("cuestionario", linea)}
+                  onArreglarTabs={() => setCuestBorrador((b) => (b === null ? b : arreglarTabs(b)))}
+                />
+              </>
+            )}
+          </div>
+
+          {/* Textos de Kari */}
+          <div className={pestana === "cuestionario" ? "hidden" : "contents"}>
 
           {versionesError && (
             <p className="shrink-0 whitespace-pre-wrap border-b border-zinc-800 px-5 py-2 text-xs text-red-400">
@@ -506,15 +710,16 @@ export function Kari({ nombre }: { nombre: string }) {
                 </div>
               ))}
               <PanelProblemas
-                problemas={problemas[pestana]}
-                hayTabs={tieneTabsAlInicio(borrador[pestana])}
-                onIr={(linea) => irALinea(pestana, linea)}
+                problemas={problemas[archivo]}
+                hayTabs={tieneTabsAlInicio(borrador[archivo])}
+                onIr={(linea) => irALinea(archivo, linea)}
                 onArreglarTabs={() =>
-                  setBorrador((b) => (b ? { ...b, [pestana]: arreglarTabs(b[pestana]) } : b))
+                  setBorrador((b) => (b ? { ...b, [archivo]: arreglarTabs(b[archivo]) } : b))
                 }
               />
             </>
           )}
+          </div>
         </section>
 
         {/* Charla */}
@@ -547,7 +752,14 @@ export function Kari({ nombre }: { nombre: string }) {
             </button>
           </div>
 
-          {panel === "ficha" && <FichaPaula ficha={ficha} error={fichaError} onReintentar={cargarFicha} />}
+          {panel === "ficha" && (
+            <FichaPaula
+              ficha={ficha}
+              error={fichaError}
+              onReintentar={cargarFicha}
+              onEditar={() => setPestana("cuestionario")}
+            />
+          )}
 
           <div className={`min-h-0 flex-1 overflow-y-auto px-5 py-5 ${panel === "charla" ? "" : "hidden"}`}>
             <div className="space-y-4">
@@ -629,10 +841,12 @@ function FichaPaula({
   ficha,
   error,
   onReintentar,
+  onEditar,
 }: {
   ficha: Ficha | null;
   error: string | null;
   onReintentar: () => void;
+  onEditar: () => void;
 }) {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 text-sm">
@@ -647,10 +861,16 @@ function FichaPaula({
         <p className="text-zinc-500">Cargando la ficha…</p>
       ) : (
         <div className="space-y-6">
-          <p className="text-xs leading-relaxed text-zinc-500">
-            Ficha vigente v{ficha.version_no}. No se edita acá: se cambia en la app de la profesional. Una charla
-            abierta sigue con la ficha con la que nació; para usar una nueva, tocá Charla nueva.
-          </p>
+          <div className="space-y-2 text-xs leading-relaxed text-zinc-500">
+            <p>
+              Ficha vigente v{ficha.version_no}. No se edita: es una copia del cuestionario, porque las tools de
+              Kari leen precios, zonas y horarios de ahí. Una charla abierta sigue con la ficha con la que nació;
+              para usar una nueva, tocá Charla nueva.
+            </p>
+            <button onClick={onEditar} className="rounded-md border border-zinc-700 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800">
+              Editar el cuestionario
+            </button>
+          </div>
 
           {ficha.bienvenida && (
             <div>
@@ -764,6 +984,74 @@ function PanelProblemas({
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** El error al guardar el cuestionario: 422 (no se escribió nada) o 503 (el Redactor falló). */
+function ErrorCuestionarioPanel({
+  error,
+  generando,
+  onReintentar,
+  onIrALinea,
+}: {
+  error: { status: number; mensaje: string; yaml: string };
+  generando: boolean;
+  onReintentar: () => void;
+  onIrALinea: (linea: number) => void;
+}) {
+  const redactor = error.status === 503;
+  const lectura = useMemo(() => erroresCuestionario(error.mensaje, error.yaml), [error]);
+  return (
+    <div
+      className={`max-h-64 shrink-0 overflow-auto border-b px-5 py-3 ${
+        redactor ? "border-amber-900 bg-amber-950/30" : "border-red-900 bg-red-950/40"
+      }`}
+    >
+      <div className="mb-1.5 flex items-center justify-between gap-3">
+        <span className={`text-xs font-medium ${redactor ? "text-amber-300" : "text-red-300"}`}>
+          {redactor
+            ? "El cuestionario se guardó, pero la ficha no se generó: Kari sigue con la de antes."
+            : error.status === 0
+              ? "No se pudo conectar"
+              : "No se guardó nada"}
+        </span>
+        {(redactor || error.status === 0) && (
+          <button
+            onClick={onReintentar}
+            disabled={generando}
+            className="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+          >
+            Reintentar
+          </button>
+        )}
+      </div>
+      {lectura.length > 0 && (
+        <ul className="mb-2 space-y-1">
+          {lectura.map((e, i) => (
+            <li key={i} className="flex items-baseline gap-2 text-sm text-red-100">
+              {e.linea !== null ? (
+                <button
+                  onClick={() => onIrALinea(e.linea!)}
+                  className="shrink-0 rounded bg-red-500/20 px-1.5 font-mono text-[11px] text-red-200 hover:bg-red-500/30"
+                >
+                  línea {e.linea}
+                </button>
+              ) : null}
+              <span>
+                <span className="font-mono text-xs text-red-300">{e.donde}</span> · {e.mensaje}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <pre
+        className={`whitespace-pre-wrap font-mono text-xs ${
+          redactor ? "text-amber-200" : lectura.length > 0 ? "text-red-300/60" : "text-red-300"
+        }`}
+      >
+        {error.mensaje}
+      </pre>
     </div>
   );
 }

@@ -29,12 +29,14 @@ export function EditorArchivo({
   tipo,
   validar,
   onVista,
+  soloLectura = false,
 }: {
   valor: string;
   onCambio: (v: string) => void;
   tipo: "yaml" | "md";
   validar: (texto: string) => Problema[];
   onVista?: (v: EditorView) => void;
+  soloLectura?: boolean;
 }) {
   // `validar` es estable salvo el de skill.md, que cambia cuando se edita
   // memory.yml (otra pestaña): reconfigurar ahí es barato.
@@ -79,6 +81,8 @@ export function EditorArchivo({
       onChange={onCambio}
       onCreateEditor={onVista}
       extensions={extensiones}
+      editable={!soloLectura}
+      readOnly={soloLectura}
       theme="dark"
       height="100%"
       className="h-full"
