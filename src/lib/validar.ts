@@ -27,7 +27,7 @@ const SKILL_KEYS = [
   "name", "description", "requires", "precondition", "complete_when", "import_tools",
   "tool_constraints", "disabled", "routing", "utter", "always_include_in_prompt", "reminder",
 ];
-const FIELD_ATTRS = ["type", "enum_values", "llm_settable", "pii", "document", "initial_value", "description"];
+const FIELD_ATTRS = ["type", "enum_values", "llm_settable", "pii", "document", "initial_value", "description", "mutable"];
 const TYPES = ["text", "bool", "int", "float", "list", "categorical", "json", "any"];
 // Las tools de la Kari del repo (src/agents/kari/tools/plataforma.py).
 const TOOLS = ["tarifa", "zona", "horarios"];
@@ -293,8 +293,6 @@ export function validarMemory(texto: string): Problema[] {
         enumNodo = aNodo;
         if (!isSeq(a.value) || !a.value.items.every((x) => isScalar(x) && typeof x.value === "string"))
           c.enNodo(aNodo, "«enum_values» es una lista de textos, cada uno con «- » en su línea.");
-      } else if (ak === "llm_settable" && isScalar(a.value) && a.value.value === true) {
-        c.enNodo(aNodo, "«llm_settable» no va acá: el modelo nunca escribe estos campos. Borrá la línea.");
       } else if (ak === "document") {
         documento = isScalar(a.value) && a.value.value === true;
       } else if (ak === "pii") {
