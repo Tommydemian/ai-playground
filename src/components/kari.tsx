@@ -39,7 +39,8 @@ type Ficha = {
 type Herramienta = { nombre: string; args: unknown; resultado: unknown };
 
 type Mensaje =
-  | { id: number; de: "martin"; texto: string }
+  // `foto` es el data URL que se mandó: se muestra desde el browser, no se le pide al back.
+  | { id: number; de: "martin"; texto: string; foto?: string }
   | {
       id: number;
       de: "kari";
@@ -59,7 +60,20 @@ const ARCHIVOS: { key: keyof Textos; label: string; tipo: "yaml" | "md" }[] = [
 const SIN_PROBLEMAS: Record<keyof Textos, Problema[]> = { agent_yml: [], memory_yml: [], skill_md: [] };
 const NINGUNO = new Set<string>();
 
+// Tope del back para `foto` (largo del data URL como string).
+const FOTO_MAX = 8 * 1024 * 1024;
+
 let nextId = 1;
+
+/** Lee un archivo de imagen como data URL. */
+function leerFoto(archivo: File) {
+  return new Promise<string>((resolve, reject) => {
+    const lector = new FileReader();
+    lector.onload = () => resolve(lector.result as string);
+    lector.onerror = () => reject(lector.error);
+    lector.readAsDataURL(archivo);
+  });
+}
 
 async function api(url: string, init?: RequestInit) {
   const res = await fetch(url, init);
@@ -107,6 +121,9 @@ export function Kari({ nombre }: { nombre: string }) {
   const [trayendo, setTrayendo] = useState<number | null>(null);
   // Versión cuyos textos se cargaron en el editor (para "volver atrás").
   const [base, setBase] = useState<number | null>(null);
+  // «Traer la Kari del repo»: versión nueva con los textos deployados.
+  const [trayendoRepo, setTrayendoRepo] = useState(false);
+  const [repoAviso, setRepoAviso] = useState<string | null>(null);
 
   // Charla: `eventos` es opaco, se manda tal cual y se reemplaza por el que vuelve.
   const [eventos, setEventos] = useState<unknown[] | null>(null);
@@ -114,6 +131,10 @@ export function Kari({ nombre }: { nombre: string }) {
   const [mensajes, setMensajes] = useState<Mensaje[]>([]);
   const [escribiendo, setEscribiendo] = useState(false);
   const [input, setInput] = useState("");
+  // Foto adjunta al próximo mensaje, como data URL. Va sola o con texto.
+  const [foto, setFoto] = useState<string | null>(null);
+  const [fotoError, setFotoError] = useState<string | null>(null);
+  const fotoRef = useRef<HTMLInputElement>(null);
   const [panel, setPanel] = useState<"charla" | "ficha">("charla");
   // La ficha con la que nace la charla: se vuelve a pedir cada vez que se abre una.
   const [ficha, setFicha] = useState<Ficha | null>(null);
@@ -308,13 +329,66 @@ export function Kari({ nombre }: { nombre: string }) {
     }
   }
 
+  /**
+   * Versión nueva con agent.yml, memory.yml y la skill tal como están en el
+   * repo deployado. Desde ahí es la que contesta; lo anterior queda en su versión.
+   */
+  async function traerDelRepo() {
+    if (trayendoRepo || trayendo !== null || guardando) return;
+    const aviso = sucio
+      ? "Tenés cambios sin guardar que se van a perder. ¿Crear una versión nueva con los textos del repo?"
+      : "Se crea una versión nueva con los textos del repo y pasa a ser la que contesta. ¿Seguir?";
+    if (!window.confirm(aviso)) return;
+    setTrayendoRepo(true);
+    setRepoAviso(null);
+    setVersionesError(null);
+    try {
+      const { status, ok, data } = await api("/api/kari/versiones/desde-repo", { method: "POST" });
+      if (manejarAuth(status)) return;
+      if (!ok) return setVersionesError(detalle(data, status));
+      setBase(null);
+      setGuardarError(null);
+      await Promise.all([cargarTextos(), cargarVersiones()]);
+      setRepoAviso(`v${data.version_id} creada con los textos del repo`);
+    } catch {
+      setVersionesError("No se pudo conectar");
+    } finally {
+      setTrayendoRepo(false);
+    }
+  }
+
   /** Vacía la charla: el próximo mensaje vuelve a ser un disparador. */
   function charlaNueva() {
     charlaId.current++; // descarta una respuesta que esté en camino
     setEventos(null);
     setMensajes([]);
     setEscribiendo(false);
+    quitarFoto();
     cargarFicha();
+  }
+
+  function quitarFoto() {
+    setFoto(null);
+    setFotoError(null);
+    if (fotoRef.current) fotoRef.current.value = "";
+  }
+
+  async function elegirFoto(archivo: File | undefined) {
+    if (!archivo) return;
+    setFotoError(null);
+    if (!archivo.type.startsWith("image/")) {
+      return setFotoError("Eso no es una imagen.");
+    }
+    try {
+      const dataUrl = await leerFoto(archivo);
+      if (dataUrl.length > FOTO_MAX) {
+        if (fotoRef.current) fotoRef.current.value = "";
+        return setFotoError("La foto pesa más de 8 MB: probá con una más chica.");
+      }
+      setFoto(dataUrl);
+    } catch {
+      setFotoError("No se pudo leer el archivo.");
+    }
   }
 
   useEffect(() => {
@@ -383,12 +457,15 @@ export function Kari({ nombre }: { nombre: string }) {
 
   async function enviar() {
     const texto = input.trim();
-    if (!texto || escribiendo) return;
-    const id = charlaId.current;
     // Sin log, la charla todavía no existe: este mensaje es el disparador que la abre.
     const abre = eventos === null;
+    // El disparador es sólo texto; en un turno alcanza con texto o foto.
+    const fotoEnviada = abre ? null : foto;
+    if ((!texto && !fotoEnviada) || escribiendo) return;
+    const id = charlaId.current;
     setInput("");
-    setMensajes((m) => [...m, { id: nextId++, de: "martin", texto }]);
+    quitarFoto();
+    setMensajes((m) => [...m, { id: nextId++, de: "martin", texto, ...(fotoEnviada ? { foto: fotoEnviada } : {}) }]);
     setEscribiendo(true);
     if (abre) cargarFicha(); // la ficha con la que nace esta charla
     let respuesta: Mensaje;
@@ -396,7 +473,11 @@ export function Kari({ nombre }: { nombre: string }) {
       const { status, ok, data } = await api(abre ? "/api/kari/charlas" : "/api/kari/turno", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(abre ? { disparador: texto } : { eventos, mensaje: texto }),
+        body: JSON.stringify(
+          abre
+            ? { disparador: texto }
+            : { eventos, ...(texto ? { mensaje: texto } : {}), ...(fotoEnviada ? { foto: fotoEnviada } : {}) },
+        ),
       });
       if (id !== charlaId.current) return;
       if (manejarAuth(status)) return;
@@ -556,6 +637,14 @@ export function Kari({ nombre }: { nombre: string }) {
                 base={sucio ? base : null}
                 onElegir={cargarVersion}
               />
+              <button
+                onClick={traerDelRepo}
+                disabled={trayendoRepo || trayendo !== null || guardando}
+                title="Crea una versión nueva con agent.yml, memory.yml y la skill tal como están deployados"
+                className="rounded-md border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 disabled:cursor-wait disabled:opacity-50"
+              >
+                {trayendoRepo ? "Trayendo…" : "Traer la Kari del repo"}
+              </button>
               {sucio && errores === 0 && <span className="text-xs text-amber-400">Sin guardar</span>}
               <button
                 onClick={guardar}
@@ -668,6 +757,15 @@ export function Kari({ nombre }: { nombre: string }) {
             </p>
           )}
 
+          {repoAviso && (
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-emerald-900 bg-emerald-950/40 px-5 py-2 text-xs text-emerald-300">
+              <span>{repoAviso}</span>
+              <button onClick={() => setRepoAviso(null)} className="text-emerald-500 hover:text-emerald-300">
+                ✕
+              </button>
+            </div>
+          )}
+
           {sucio && base !== null && versiones?.[0]?.version_id !== base && (
             <div className="shrink-0 border-b border-zinc-800 bg-amber-400/10 px-5 py-2 text-xs text-amber-300">
               Textos de v{base} en el editor. Guardá para que la charla conteste con ellos (queda como
@@ -773,8 +871,12 @@ export function Kari({ nombre }: { nombre: string }) {
               {mensajes.map((m) =>
                 m.de === "martin" ? (
                   <div key={m.id} className="flex justify-end">
-                    <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-zinc-100 px-4 py-2 text-sm text-zinc-900">
-                      {m.texto}
+                    <div className="max-w-[80%] overflow-hidden rounded-2xl bg-zinc-100 text-sm text-zinc-900">
+                      {m.foto && (
+                        // eslint-disable-next-line @next/next/no-img-element -- data URL local, sin optimizar
+                        <img src={m.foto} alt="Foto enviada" className="max-h-72 w-full object-cover" />
+                      )}
+                      {m.texto && <div className="whitespace-pre-wrap px-4 py-2">{m.texto}</div>}
                     </div>
                   </div>
                 ) : (
@@ -791,8 +893,24 @@ export function Kari({ nombre }: { nombre: string }) {
               e.preventDefault();
               enviar();
             }}
-            className={`flex gap-2 border-t border-zinc-800 px-5 py-4 ${panel === "charla" ? "" : "hidden"}`}
+            className={`flex flex-col gap-2 border-t border-zinc-800 px-5 py-4 ${panel === "charla" ? "" : "hidden"}`}
           >
+            {(foto || fotoError) && (
+              <div className="flex items-center gap-3 text-xs">
+                {foto && (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element -- data URL local, sin optimizar */}
+                    <img src={foto} alt="Foto a enviar" className="h-14 w-14 rounded-md object-cover" />
+                    <span className="text-zinc-400">Foto lista para mandar{input.trim() ? "" : " sola"}.</span>
+                    <button type="button" onClick={quitarFoto} className="text-zinc-500 hover:text-zinc-200">
+                      Quitar
+                    </button>
+                  </>
+                )}
+                {fotoError && <span className="text-red-400">{fotoError}</span>}
+              </div>
+            )}
+            <div className="flex gap-2">
             <textarea
               ref={inputRef}
               value={input}
@@ -809,13 +927,35 @@ export function Kari({ nombre }: { nombre: string }) {
               placeholder="Escribile a Kari como si fueras una clienta…"
               className="flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm outline-none placeholder:text-zinc-600 focus:border-zinc-600 disabled:opacity-50"
             />
+            <input
+              ref={fotoRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => elegirFoto(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              onClick={() => fotoRef.current?.click()}
+              disabled={escribiendo || eventos === null}
+              title={
+                eventos === null
+                  ? "Primero abrí la charla con un mensaje; la foto va en los turnos siguientes"
+                  : "Adjuntar una foto"
+              }
+              aria-label="Adjuntar foto"
+              className="rounded-lg border border-zinc-800 px-3 text-sm text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              📎
+            </button>
             <button
               type="submit"
-              disabled={!input.trim() || escribiendo}
+              disabled={(!input.trim() && !(foto && eventos !== null)) || escribiendo}
               className="rounded-lg bg-zinc-100 px-4 text-sm font-medium text-zinc-900 disabled:opacity-40"
             >
               Enviar
             </button>
+            </div>
           </form>
         </section>
       </div>
